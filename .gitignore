@@ -11,3 +11,5 @@ tmp/
 
 # Multiuser Editor access list (local credentials, do not commit).
 .multiuser_access_list.json
+blazium/
+results/
