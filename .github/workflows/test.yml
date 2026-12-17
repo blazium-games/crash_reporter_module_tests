@@ -1,0 +1,113 @@
+name: Crash Reporter Module Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      blazium_ref:
+        description: "Blazium engine git ref override for all branches"
+        required: false
+        default: ""
+        type: string
+      blazium_43_ref:
+        description: "Blazium 4.3 (blazium-dev) git ref override"
+        required: false
+        default: ""
+        type: string
+      blazium_48_ref:
+        description: "Blazium 4.8 (blazium_4.8) git ref override"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: crash_reporter_module_tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build editor and run Crash Reporter suites (${{ matrix.blazium_branch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        blazium_branch:
+          - blazium-dev
+          - blazium_4.8
+    steps:
+      - name: Checkout test project
+        uses: actions/checkout@v4
+
+      - name: Checkout Blazium engine
+        uses: actions/checkout@v4
+        with:
+          repository: blazium-games/blazium
+          ref: ${{ matrix.blazium_branch == 'blazium-dev' && (github.event.inputs.blazium_43_ref || github.event.inputs.blazium_ref || 'blazium-dev') || (github.event.inputs.blazium_48_ref || github.event.inputs.blazium_ref || 'blazium_4.8') }}
+          path: blazium
+          submodules: recursive
+
+      - name: Keep engine checkout out of project scan
+        run: touch blazium/.gdignore
+
+      - name: Free disk space on runner
+        run: sudo rm -rf /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-bin
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install SCons
+        run: python -m pip install scons zstandard
+
+      - name: Cache SCons build objects
+        uses: actions/cache@v4
+        with:
+          path: blazium/.scons_cache
+          key: scons-linux-${{ matrix.blazium_branch }}-crash_reporter-${{ hashFiles('blazium/SConstruct', 'blazium/modules/crash_reporter/**') }}
+          restore-keys: |
+            scons-linux-${{ matrix.blazium_branch }}-crash_reporter-
+            scons-linux-${{ matrix.blazium_branch }}-
+
+      - name: Build editor with crash_reporter and Autowork
+        working-directory: blazium
+        run: |
+          EXTRA_BRANCH_FLAGS=""
+          if [ "${{ matrix.blazium_branch }}" = "blazium_4.8" ]; then
+            EXTRA_BRANCH_FLAGS="accesskit=no"
+          fi
+          python -m SCons platform=linuxbsd target=editor debug_symbols=no tests=no module_autowork_enabled=yes module_crash_reporter_enabled=yes $EXTRA_BRANCH_FLAGS cache_path=.scons_cache cache_limit=5 redirect_build_objects=no -j$(nproc)
+
+      - name: Export editor binary path
+        run: |
+          BIN=$(ls -1 blazium/bin/blazium.linuxbsd.editor* | head -n 1)
+          if [ -z "$BIN" ]; then
+            ls -la blazium/bin || true
+            echo "Editor binary not found under blazium/bin" >&2
+            exit 1
+          fi
+          chmod +x "$BIN"
+          echo "BLAZIUM_BIN=$PWD/$BIN" >> "$GITHUB_ENV"
+
+      - name: Run Crash Reporter test runner
+        timeout-minutes: 25
+        run: |
+          mkdir -p results
+          "$BLAZIUM_BIN" --headless --path "$PWD" -s run_tests.gd | tee results/stdout.log
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash_reporter-results-${{ matrix.blazium_branch }}
+          path: results/
+          if-no-files-found: ignore
