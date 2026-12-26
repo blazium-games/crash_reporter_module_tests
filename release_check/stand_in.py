@@ -83,7 +83,11 @@ class StandIn:
             def log_message(self, *args):
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+        class Server(http.server.ThreadingHTTPServer):
+            # On Windows "localhost" is the IPv6 address first.
+            address_family, _, _, _, address = socket.getaddrinfo("localhost", PORT, type=socket.SOCK_STREAM)[0]
+
+        self.server = Server(Server.address, Handler)
         self.server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
