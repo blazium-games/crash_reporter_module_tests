@@ -14,6 +14,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -91,7 +92,7 @@ class StandIn:
             def server_bind(self):
                 # Small buffers and packets, or a dump fits into the memory of the network at once.
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-                if hasattr(socket, "TCP_MAXSEG"):
+                if sys.platform == "linux":
                     self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 536)
                 super().server_bind()
 
