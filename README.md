@@ -66,6 +66,12 @@ The workflow **Crash reports of a release** runs it on Windows and Linux once a 
 - `features.json` lists the crash features that no later release may lose. Add new ones after a release has them. Each run prints the full list.
 - `known.json` lists faults of released versions, with the last version that has them. Every later version has to be right.
 
+## The shared report format
+
+`report_format/report-format-v1.json` has one example of each report that the engine, the Blazium Crash Reporter and the Unity package send. Each of them, and the service, tests against a copy of this file. The release check compares the real reports of a release with it.
+
+To change the format, change this file first, then copy it to `static/schemas` in games_docs and to `tests` in games_unity and blazium_crash_reporter. The workflow fails when a copy is different. A new field goes into `optional` until every supported version sends it. The Unreal plugin sends no crash or error reports.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
