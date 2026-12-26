@@ -52,7 +52,7 @@ blazium --headless --path . -s run_tests.gd
 
 ## Check a release
 
-`release_check` takes the public files of a Blazium release and lets a small game crash: on the main thread, on a worker thread, with a script error, after a no, and before the player chose. It also puts a stand-in for the crash window beside the game, and checks that the window opens once for a crash. It compares each report with what a stand-in on the same computer receives. Nothing is sent to Blazium Games.
+`release_check` takes the public files of a Blazium release and lets a small game crash: on the main thread, on a worker thread, with a script error, after a no, and before the player chose. It also puts a stand-in for the crash window beside the game, and checks that the window opens once for a crash. It compares each report with what a stand-in on the same computer receives over HTTPS. The game trusts only a certificate that is made for the run. Nothing is sent to Blazium Games.
 
 ```bash
 python release_check/check.py                  # the newest release

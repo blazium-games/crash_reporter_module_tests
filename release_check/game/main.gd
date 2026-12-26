@@ -8,7 +8,7 @@ extends Node
 #   approve       sends the waiting script error, as a game does after the player agreed
 # It says everything to check.py in lines that start with "CHECK ".
 
-const LOCAL := "http://127.0.0.1:8377/"
+const LOCAL := "https://localhost:8377/"
 
 var _job := ""
 
