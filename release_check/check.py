@@ -26,6 +26,7 @@ SYSTEM = "Windows" if WINDOWS else "Linux"
 APP, BUILD = "00000000-0000-4000-8000-000000000566", "release-check"
 LINE = "Player wrote to"
 SECRETS = ("someone@example.com", "abcdefgh12345678")
+FORMAT = json.loads((HERE.parent / "report_format" / "report-format-v1.json").read_text(encoding="utf-8"))
 results = []
 
 
@@ -112,11 +113,37 @@ class Run:
         return [p for name, p in self.files.items() if name.endswith(ending)]
 
 
+def shape(example, got, optional, path=""):
+    """Where a report differs from the shared example in its names or types."""
+    if isinstance(example, dict) and isinstance(got, dict) and path != "metadata.context.tags":
+        for key in {**example, **got}:
+            here = f"{path}.{key}".lstrip(".")
+            if key not in got:
+                if here not in optional:
+                    yield here + " is missing"
+            elif key not in example:
+                if here not in optional:
+                    yield here + " is not in the example"
+            else:
+                yield from shape(example[key], got[key], optional, here)
+    elif isinstance(example, list) and isinstance(got, list):
+        for item in got:
+            yield from shape(example[0], item, optional, path)
+    else:
+        kinds = [{bool: "bool", int: "number", float: "number"}.get(type(v), type(v).__name__) for v in (example, got)]
+        if kinds[0] != kinds[1]:
+            yield f"{path} is {kinds[1]}, not {kinds[0]}"
+
+
 def compare(case, written, got, dump=None):
     """The report that arrived has everything the engine wrote, unchanged."""
     report = got["report"]
     different = [k for k, v in written.items() if k != "dump_path" and report.get(k) != v]
     check(case, "the report arrives as the engine wrote it", not different, {k: (written[k], report.get(k)) for k in different})
+    kind = "engine_script_error" if case == "script" else "engine_crash"
+    example = next(r for r in FORMAT["reports"] if r["id"] == kind)
+    wrong = list(shape(example["body"], report, example["optional"]))
+    check(case, "it has the shape of the shared example", not wrong, wrong)
     check(case, "it names the game and the build", got["headers"].get("X-App-Id") == APP and got["headers"].get("X-Build-Id") == BUILD, got["headers"])
     check(case, "it holds no folder of this computer", str(pathlib.Path.home().name).lower() not in json.dumps(report).lower().replace("\\\\", "\\") or len(pathlib.Path.home().name) < 4, "the user name is in the report")
     if dump is not None:
@@ -237,7 +264,8 @@ finally:
     stand_in.close()
 wrong = [r for r in results if r["result"] == "wrong"]
 right = sum(r["result"] == "right" for r in results)
-summary = {"release": name, "system": SYSTEM, "engine": about.get("engine"), "commit": about.get("hash"), "wrong": len(wrong), "checks": results, "features": have}
+received = {r["report"].get("metadata", {}).get("kind", "?"): r["report"] for r in stand_in.reports}
+summary = {"release": name, "system": SYSTEM, "engine": about.get("engine"), "commit": about.get("hash"), "wrong": len(wrong), "checks": results, "features": have, "received": received}
 if args.results:
     pathlib.Path(args.results).write_text(json.dumps(summary, indent=1))
 if os.environ.get("GITHUB_STEP_SUMMARY"):

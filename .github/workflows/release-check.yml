@@ -12,7 +12,7 @@ on:
         default: ""
         type: string
   pull_request:
-    paths: ["release_check/**", ".github/workflows/release-check.yml"]
+    paths: ["release_check/**", "report_format/**", ".github/workflows/release-check.yml"]
   schedule:
     - cron: "17 6 * * *" # Once a day. A release that was right is not checked again.
 
@@ -24,6 +24,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  copies:
+    name: Copies of the report format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The other repositories have the same file
+        run: |
+          wrong=0
+          for copy in games_docs/HEAD/static/schemas games_unity/HEAD/tests blazium_crash_reporter/HEAD/tests; do
+            code=$(curl -sSL --retry 3 -o copy.json -w '%{http_code}' "https://raw.githubusercontent.com/blazium-games/$copy/report-format-v1.json")
+            if [ "$code" = 404 ]; then echo "::warning::$copy has no copy yet"; continue; fi
+            if [ "$code" != 200 ] || ! diff -u report_format/report-format-v1.json copy.json; then echo "::error::$copy is different"; wrong=1; fi
+          done
+          exit $wrong
+
   release:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -56,7 +74,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: results
-          key: right-${{ matrix.os }}-${{ needs.release.outputs.tag }}-${{ hashFiles('release_check/**') }}
+          key: right-${{ matrix.os }}-${{ needs.release.outputs.tag }}-${{ hashFiles('release_check/**', 'report_format/**') }}
 
       - name: Make the live service unreachable
         if: steps.before.outputs.cache-hit != 'true'
@@ -101,7 +119,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: results
-          key: right-${{ matrix.os }}-${{ needs.release.outputs.tag }}-${{ hashFiles('release_check/**') }}
+          key: right-${{ matrix.os }}-${{ needs.release.outputs.tag }}-${{ hashFiles('release_check/**', 'report_format/**') }}
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && steps.before.outputs.cache-hit != 'true'

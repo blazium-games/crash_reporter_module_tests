@@ -3,10 +3,10 @@ name: Crash Reporter Module Tests
 on:
   push:
     branches: [master]
-    paths-ignore: ["release_check/**", ".github/workflows/release-check.yml", "README.md"]
+    paths-ignore: ["release_check/**", "report_format/**", ".github/workflows/release-check.yml", "README.md"]
   pull_request:
     branches: [master]
-    paths-ignore: ["release_check/**", ".github/workflows/release-check.yml", "README.md"]
+    paths-ignore: ["release_check/**", "report_format/**", ".github/workflows/release-check.yml", "README.md"]
   workflow_dispatch:
     inputs:
       blazium_ref:
