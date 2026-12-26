@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 import minidump
 import release_files
@@ -63,13 +64,20 @@ def fetch(args, work):
     return info["tag_name"], editor, template, debug
 
 
-def export(editor, template, work, kind):
-    game = work / kind / "game"
+def export(editor, template, work, kind, folder="", settings=()):
+    folder = folder or kind
+    game = work / folder / "game"
     shutil.copytree(HERE / "game", game)
     preset = (game / "export_presets.cfg.in").read_text()
     preset = preset.replace("@PLATFORM@", "Windows Desktop" if WINDOWS else "Linux").replace("@TEMPLATE@", pathlib.Path(template).resolve().as_posix())
     (game / "export_presets.cfg").write_text(preset)
-    out = work / kind / "out" / ("check.exe" if WINDOWS else "check.x86_64")
+    project = (game / "project.godot").read_text()
+    for old, new in settings:
+        if old not in project:
+            raise SystemExit(f"{old} is not in project.godot")
+        project = project.replace(old, new)
+    (game / "project.godot").write_text(project)
+    out = work / folder / "out" / ("check.exe" if WINDOWS else "check.x86_64")
     out.parent.mkdir()
     # The editor keeps its own settings and its own crash reports in the work folder.
     done = subprocess.run([editor, "--headless", "--path", str(game), "--export-" + kind, "check", str(out)],
@@ -218,11 +226,67 @@ def refused(game, work, case, words):
     check(case, f"nothing is sent {words}", len(stand_in.reports) == before and not after.files, sorted(after.files))
 
 
+def window(editor, template, work):
+    """The crash window opens once for a crash, and not again at the next starts."""
+    folder = "crash_reporter/"
+    game = export(editor, template, work, "release", "window", [
+        (folder + "upload_mode=1", folder + "upload_mode=2"), (folder + "spawn_on_crash=false", folder + "spawn_on_crash=true"),
+        (folder + "spawn_on_next_launch=false", folder + "spawn_on_next_launch=true")])
+    opened = put_window(game.parent)
+    home = work / "window-home"
+    before = len(stand_in.reports)
+    run = Run(game, home, "main")
+    if not check("window", "the crash is saved", len(run.of(".dmp")) == 1, sorted(run.files)):
+        return
+    if WINDOWS:
+        wait_for(opened)
+        first = opened.read_text(encoding="utf-8-sig").splitlines() if opened.exists() else []
+        check("window", "it opens right after the crash", len(first) == 1, first)
+        check("window", "it can start the game again", first and f"--restart {game.as_posix()}".lower() in first[0].lower().replace("\\", "/"), first)
+    for _ in range(5):
+        Run(game, home, "about")
+    wait_for(opened)
+    time.sleep(1)
+    times = opened.read_text(encoding="utf-8-sig").splitlines() if opened.exists() else []
+    check("window", "it opens once for a crash and five more starts", len(times) == 1, f"it opened {len(times)} times")
+    seen["window"] = {word: True for line in times for word in line.split() if word.startswith("--")}
+    check("window", "nothing is sent without the player", len(stand_in.reports) == before, len(stand_in.reports) - before)
+
+
+def put_window(folder):
+    """A stand-in for the crash window. It marks each report as seen, as the real one does."""
+    opened = folder / "opened.txt"
+    if not WINDOWS:
+        program = folder / "crash_reporter"
+        program.write_text(f'''#!/bin/sh
+echo "$*" >> "{opened}"
+for dump in "$2"/*.dmp; do printf shown > "${{dump%.dmp}}.state"; done
+''')
+        program.chmod(0o755)
+        return opened
+    source = folder / "window.cs"
+    source.write_text("""using System; using System.IO;
+class Window { static void Main(string[] a) {
+  foreach (string dump in Directory.GetFiles(a[Array.IndexOf(a, "--crash-dir") + 1], "*.dmp")) File.WriteAllText(Path.ChangeExtension(dump, "state"), "shown");
+  File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "opened.txt"), String.Join(" ", a) + "\\n");
+} }""")
+    compiler = pathlib.Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    subprocess.run([str(compiler), "/nologo", "/target:winexe", f"/out:{folder / 'crash_reporter.exe'}", str(source)], check=True)
+    return opened
+
+
+def wait_for(path):
+    for _ in range(40):
+        if path.exists():
+            return
+        time.sleep(0.25)
+
+
 def features(said):
     """What this engine can do. A feature in features.json may never get lost."""
     now = {"breakpad": said.get("breakpad"), "http_upload": said.get("http")}
     now.update({"method " + m: True for m in said.get("methods") or []})
-    for part in ("report", "context"):
+    for part in ("report", "context", "window"):
         now.update({f"{part} {k}": True for k in seen.get(part, {})})
     have = sorted(k for k, v in now.items() if v)
     lost = [k for k in json.loads((HERE / "features.json").read_text()) if k not in have]
@@ -258,6 +322,7 @@ try:
         script(export(editor, debug, work, "debug"), work)
     refused(game, work, "no", "after a no")
     refused(game, work, "open", "before the player chose")
+    window(editor, template, work)
     check("all", "the game asked for nothing else", not stand_in.other, stand_in.other)
     have = features(about)
 finally:
