@@ -1,0 +1,250 @@
+"""Lets a small game crash with the public files of a Blazium release, and compares
+what the engine wrote with what a stand-in on this computer receives.
+
+    python check.py                    the newest release
+    python check.py --tag v0.9.142     one release
+    python check.py --editor E --template T --debug-template D    your own build
+
+Nothing goes to Blazium Games: the game stops when its address is not the stand-in."""
+
+import argparse
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import minidump
+import release_files
+from stand_in import StandIn
+
+HERE = pathlib.Path(__file__).resolve().parent
+WINDOWS = sys.platform == "win32"
+SYSTEM = "Windows" if WINDOWS else "Linux"
+APP, BUILD = "00000000-0000-4000-8000-000000000566", "release-check"
+LINE = "Player wrote to"
+SECRETS = ("someone@example.com", "abcdefgh12345678")
+results = []
+
+
+def known(case):
+    """Why this may fail in this release. A later release has to be right."""
+    if not name.startswith("v"):
+        return ""
+    number = [int(n) for n in name[1:].split(".")]
+    return next((k["why"] for k in json.loads((HERE / "known.json").read_text())
+                 if k["case"] == case and k["system"] == SYSTEM and number <= [int(n) for n in k["until"].split(".")]), "")
+
+
+def check(case, what, good, detail=""):
+    result = "right" if good else "known" if known(case) else "wrong"
+    results.append({"case": case, "what": what, "result": result, "detail": "" if good else known(case) or str(detail)[:300]})
+    print(f"{result}  {case}: {what}" + ("" if good else f" ({results[-1]['detail']})"), flush=True)
+    return bool(good)
+
+
+def fetch(args, work):
+    info = release_files.release(args.tag)
+    print("Release", info["tag_name"])
+    with release_files.open_zip(release_files.asset(info, "_windows.64bit.zip" if WINDOWS else "_linux.x86_64.zip"), work, args.whole) as z:
+        editor = z.extract(max(z.infolist(), key=lambda f: f.file_size), work)
+    with release_files.open_zip(release_files.asset(info, "_export_templates.tpz"), work, args.whole) as z:
+        wanted = "windows_{}_x86_64.exe" if WINDOWS else "linux_{}.x86_64"
+        template, debug = (z.extract(next(f for f in z.infolist() if f.filename.split("/")[-1] == wanted.format(kind)), work) for kind in ("release", "debug"))
+        if args.android:
+            z.extract(next(f for f in z.infolist() if f.filename.split("/")[-1] == "android_release.apk"), args.android)
+    for path in (editor, template, debug):
+        os.chmod(path, 0o755)
+    for archive in work.glob("*.tpz"):
+        archive.unlink()
+    return info["tag_name"], editor, template, debug
+
+
+def export(editor, template, work, kind):
+    game = work / kind / "game"
+    shutil.copytree(HERE / "game", game)
+    preset = (game / "export_presets.cfg.in").read_text()
+    preset = preset.replace("@PLATFORM@", "Windows Desktop" if WINDOWS else "Linux").replace("@TEMPLATE@", pathlib.Path(template).resolve().as_posix())
+    (game / "export_presets.cfg").write_text(preset)
+    out = work / kind / "out" / ("check.exe" if WINDOWS else "check.x86_64")
+    out.parent.mkdir()
+    # The editor keeps its own settings and its own crash reports in the work folder.
+    done = subprocess.run([editor, "--headless", "--path", str(game), "--export-" + kind, "check", str(out)],
+                          env=environment(work / "editor"), capture_output=True, text=True, errors="replace", timeout=600)
+    if not out.exists():
+        print(done.stdout[-4000:], done.stderr[-4000:])
+        raise SystemExit("The editor of this release could not export the small game.")
+    return out
+
+
+def environment(home):
+    """Every run has its own data folder, and no setting of this computer."""
+    home.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLAZIUM_")}
+    env.update(APPDATA=str(home), LOCALAPPDATA=str(home), XDG_DATA_HOME=str(home), XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(home))
+    env["BLAZIUM_CRASH_REPORTER_ENABLED" if "editor" in home.name else "BLAZIUM_CHECK"] = "0"
+    return env
+
+
+class Run:
+    """One start of the game."""
+
+    def __init__(self, game, home, job):
+        try:
+            done = subprocess.run([str(game), "--headless", "--", job], env=environment(home), capture_output=True, text=True, errors="replace", timeout=120)
+            self.code, self.text = done.returncode, done.stdout + done.stderr
+        except subprocess.TimeoutExpired as error:
+            self.code, self.text = None, str(error)
+        self.said = {}
+        for line in self.text.splitlines():
+            if line.startswith("CHECK "):
+                self.said.update(json.loads(line[6:]))
+        if self.said.get("stop"):
+            raise SystemExit(f"{job}: {self.said['stop']} (endpoint {self.said.get('endpoint')})")
+        self.files = {}
+        folder = self.said.get("crash_dir")
+        if folder and pathlib.Path(folder).is_dir():
+            self.files = {p.name: p for p in sorted(pathlib.Path(folder).iterdir()) if p.is_file()}
+
+    def of(self, ending):
+        return [p for name, p in self.files.items() if name.endswith(ending)]
+
+
+def compare(case, written, got, dump=None):
+    """The report that arrived has everything the engine wrote, unchanged."""
+    report = got["report"]
+    different = [k for k, v in written.items() if k != "dump_path" and report.get(k) != v]
+    check(case, "the report arrives as the engine wrote it", not different, {k: (written[k], report.get(k)) for k in different})
+    check(case, "it names the game and the build", got["headers"].get("X-App-Id") == APP and got["headers"].get("X-Build-Id") == BUILD, got["headers"])
+    check(case, "it holds no folder of this computer", str(pathlib.Path.home().name).lower() not in json.dumps(report).lower().replace("\\\\", "\\") or len(pathlib.Path.home().name) < 4, "the user name is in the report")
+    if dump is not None:
+        received = stand_in.files.get(got["uid"] + "/dump", b"")
+        check(case, "the dump arrives whole", received == dump, f"{len(received)} of {len(dump)} bytes")
+        log = stand_in.files.get(got["uid"] + "/log", b"").decode("utf-8", "replace")
+        check(case, "the log of the crashed run arrives", LINE in log, log[-200:] or "no log")
+        check(case, "the log has no email address and no token", log and not any(s in log for s in SECRETS), log[-300:])
+
+
+def crash(game, work, case):
+    home = work / case
+    run = Run(game, home, case)
+    if not check(case, "the crash ends the game", run.code not in (0, None), f"exit code {run.code}: {run.text[-300:]}"):
+        return
+    dumps, reports, logs = run.of(".dmp"), run.of(".json"), run.of(".log")
+    if not check(case, "one dump, one report and one log are written", len(dumps) == len(reports) == len(logs) == 1, sorted(run.files)):
+        return
+    dump = dumps[0].read_bytes()
+    facts = minidump.read(dump)
+    first = facts["crashed"] == (facts["threads"] or [None])[0]
+    check(case, "the dump names the thread that crashed", facts["crashed"] in facts["threads"] and first == (case == "main"), facts)
+    report = json.loads(reports[0].read_text(encoding="utf-8"))
+    describe(case, run, report, "crash")
+    before = len(stand_in.reports)
+    sent = Run(game, home, "send")
+    arrived = stand_in.reports[before:]
+    if check(case, "the next start sends it once", len(arrived) == 1 and sent.said.get("sent"), f"{len(arrived)} arrived; {sent.text[-300:]}"):
+        compare(case, report, arrived[0], dump)
+        check(case, "it is deleted after it was sent", not sent.of(".dmp") and not sent.of(".json") and not sent.of(".log"), sorted(sent.files))
+
+
+def describe(case, run, report, kind):
+    details = report.get("metadata") or {}
+    context = details.get("context") or {}
+    seen.setdefault("report", {}).update({k: True for k in report if report[k] not in ("", None)})
+    seen.setdefault("context", {}).update({k: True for k in context})
+    check(case, "the report says what it is", details.get("kind") == kind, details.get("kind"))
+    want = {"app_id": APP, "build_id": BUILD, "app_version": "1.2.3", "app_name": "Blazium release check", "arch": "x86_64", "os": SYSTEM}
+    check(case, "game, version, build and system are right", all(report.get(k) == v for k, v in want.items()), {k: report.get(k) for k in want})
+    if kind == "crash":
+        check(case, "it names the engine and its commit", report.get("engine_version") and report.get("engine_hash") == run.said.get("hash"), (report.get("engine_version"), report.get("engine_hash"), run.said.get("hash")))
+    steps = [b.get("message") for b in context.get("breadcrumbs") or []]
+    check(case, "it has the scene, the tag and the step of the game", context.get("scene") == "CheckScene" and (context.get("tags") or {}).get("level") == "dock" and "Opened the map" in steps, context)
+
+
+def script(game, work):
+    # A release export leaves out most checks of a script, so this is a debug export.
+    home = work / "script"
+    run = Run(game, home, "script")
+    check("script", "the game goes on after a script error", run.said.get("done"), run.text[-300:])
+    reports = run.of(".json")
+    if not check("script", "one report without a dump is written", len(reports) == 1 and not run.of(".dmp"), sorted(run.files)):
+        return
+    report = json.loads(reports[0].read_text(encoding="utf-8"))
+    describe("script", run, report, "script_error")
+    before = len(stand_in.reports)
+    Run(game, home, "send")
+    check("script", "it is not sent before the player agrees", len(stand_in.reports) == before, "it was sent by itself")
+    sent = Run(game, home, "approve")
+    arrived = stand_in.reports[before:]
+    if check("script", "it is sent once the game asks for it", len(arrived) == 1, sent.text[-300:]):
+        compare("script", report, arrived[0])
+
+
+def refused(game, work, case, words):
+    before = len(stand_in.reports)
+    run = Run(game, work / case, case)
+    check(case, "the crash ends the game", run.code not in (0, None), run.code)
+    check(case, f"nothing is written {words}", not run.files, sorted(run.files))
+    after = Run(game, work / case, "send")
+    check(case, f"nothing is sent {words}", len(stand_in.reports) == before and not after.files, sorted(after.files))
+
+
+def features(said):
+    """What this engine can do. A feature in features.json may never get lost."""
+    now = {"breakpad": said.get("breakpad"), "http_upload": said.get("http")}
+    now.update({"method " + m: True for m in said.get("methods") or []})
+    for part in ("report", "context"):
+        now.update({f"{part} {k}": True for k in seen.get(part, {})})
+    have = sorted(k for k, v in now.items() if v)
+    lost = [k for k in json.loads((HERE / "features.json").read_text()) if k not in have]
+    check("features", "no known crash feature is missing", not lost, lost)
+    return have
+
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("--tag", default="")
+parser.add_argument("--whole", action="store_true", help="download whole files and compare their checksums")
+parser.add_argument("--editor")
+parser.add_argument("--template")
+parser.add_argument("--debug-template")
+parser.add_argument("--work", help="an empty folder; the default is a temporary one")
+parser.add_argument("--android", help="also put the Android template of the release into this folder")
+parser.add_argument("--results", help="write the results to this file")
+args = parser.parse_args()
+seen = {}
+work = pathlib.Path(args.work or tempfile.mkdtemp(prefix="release-check-")).resolve()
+work.mkdir(parents=True, exist_ok=True)
+name = ""
+name, editor, template, debug = ("own build", args.editor, args.template, args.debug_template) if args.editor else fetch(args, work)
+game = export(editor, template, work, "release")
+stand_in = StandIn()
+try:
+    first = Run(game, work / "about", "about")
+    about = first.said
+    if not about or first.code != 0:
+        raise SystemExit(f"The exported game did not run (exit code {first.code}).\n{first.text[-3000:]}")
+    for case in ("main", "worker"):
+        crash(game, work, case)
+    if debug:
+        script(export(editor, debug, work, "debug"), work)
+    refused(game, work, "no", "after a no")
+    refused(game, work, "open", "before the player chose")
+    check("all", "the game asked for nothing else", not stand_in.other, stand_in.other)
+    have = features(about)
+finally:
+    stand_in.close()
+wrong = [r for r in results if r["result"] == "wrong"]
+right = sum(r["result"] == "right" for r in results)
+summary = {"release": name, "system": SYSTEM, "engine": about.get("engine"), "commit": about.get("hash"), "wrong": len(wrong), "checks": results, "features": have}
+if args.results:
+    pathlib.Path(args.results).write_text(json.dumps(summary, indent=1))
+if os.environ.get("GITHUB_STEP_SUMMARY"):
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as page:
+        page.write(f"## Crash reports of {name} on {summary['system']}\n\nEngine {about.get('engine')}, commit `{about.get('hash')}`. {right} of {len(results)} checks are right.\n\n| Run | Check | Result |\n|---|---|---|\n")
+        for r in results:
+            page.write(f"| {r['case']} | {r['what']} | {r['result']} {r['detail'].replace('|', '/').replace(chr(10), ' ')} |\n")
+        page.write("\n<details><summary>Crash features of this engine</summary>\n\n" + "\n".join(f"- {f}" for f in have) + "\n\n</details>\n")
+print(f"\n{name}, engine {about.get('engine')} {about.get('hash')}: {right} of {len(results)} checks are right")
+sys.exit(1 if wrong else 0)

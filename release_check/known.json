@@ -1,0 +1,3 @@
+[
+  {"until": "0.9.142", "system": "Windows", "case": "worker", "why": "The Windows engine writes a report only for a crash on the main thread. Fixed by blazium-games/blazium#997."}
+]
