@@ -108,6 +108,15 @@ jobs:
           gh run download "$RUN" -R blazium-games/blazium -n windows-editor -D build/editor
           gh run download "$RUN" -R blazium-games/blazium -n windows-template -D build/template
 
+      - name: A screen with a window manager, for the minimized window
+        if: runner.os == 'Linux' && steps.before.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb openbox > /dev/null
+          Xvfb :99 -screen 0 1280x720x24 > /dev/null 2>&1 &
+          sleep 2
+          DISPLAY=:99 openbox > /dev/null 2>&1 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+
       - name: Crash and compare
         if: steps.before.outputs.cache-hit != 'true'
         shell: bash

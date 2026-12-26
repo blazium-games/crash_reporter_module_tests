@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import minidump
@@ -101,10 +102,14 @@ def environment(home):
 class Run:
     """One start of the game."""
 
-    def __init__(self, game, home, job):
+    def __init__(self, game, home, job, options=("--headless",)):
+        command = [str(game), *options, "--", job]
         try:
-            done = subprocess.run([str(game), "--headless", "--", job], env=environment(home), capture_output=True, text=True, errors="replace", timeout=120)
-            self.code, self.text = done.returncode, done.stdout + done.stderr
+            if job == "pause":
+                self.code, self.text = paused(command, environment(home))
+            else:
+                done = subprocess.run(command, env=environment(home), capture_output=True, text=True, errors="replace", timeout=120)
+                self.code, self.text = done.returncode, done.stdout + done.stderr
         except subprocess.TimeoutExpired as error:
             self.code, self.text = None, str(error)
         self.said = {}
@@ -120,6 +125,24 @@ class Run:
 
     def of(self, ending):
         return [p for name, p in self.files.items() if name.endswith(ending)]
+
+
+def paused(command, env):
+    """Starts the game with the engine's own debugger, and lets it go on 9 seconds after its breakpoint."""
+    game = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    stop = threading.Timer(120, game.kill)
+    stop.start()
+    try:
+        lines = []
+        for line in game.stdout:
+            lines.append(line)
+            if '"pausing"' in line:
+                time.sleep(9)
+                break
+        rest = game.communicate("continue\n")[0] if game.poll() is None else game.stdout.read()
+        return game.returncode, "".join(lines) + rest
+    finally:
+        stop.cancel()
 
 
 def shape(example, got, optional, path=""):
@@ -193,7 +216,7 @@ def describe(case, run, report, kind):
     check(case, "the report says what it is", details.get("kind") == kind, details.get("kind"))
     want = {"app_id": APP, "build_id": BUILD, "app_version": "1.2.3", "app_name": "Blazium release check", "arch": "x86_64", "os": SYSTEM}
     check(case, "game, version, build and system are right", all(report.get(k) == v for k, v in want.items()), {k: report.get(k) for k in want})
-    if kind == "crash":
+    if kind != "script_error":
         check(case, "it names the engine and its commit", report.get("engine_version") and report.get("engine_hash") == run.said.get("hash"), (report.get("engine_version"), report.get("engine_hash"), run.said.get("hash")))
     steps = [b.get("message") for b in context.get("breadcrumbs") or []]
     check(case, "it has the scene, the tag and the step of the game", context.get("scene") == "CheckScene" and (context.get("tags") or {}).get("level") == "dock" and "Opened the map" in steps, context)
@@ -216,6 +239,42 @@ def script(game, work):
     arrived = stand_in.reports[before:]
     if check("script", "it is sent once the game asks for it", len(arrived) == 1, sent.text[-300:]):
         compare("script", report, arrived[0])
+
+
+def freeze(editor, template, debug, work):
+    """A game that stands still writes one report. A minimized window and a pause in the debugger write none."""
+    watch = [("crash_reporter/detect_hangs=false", "crash_reporter/detect_hangs=true")]
+    game = export(editor, template, work, "release", "freeze", watch)
+    home = work / "freeze-home"
+    run = Run(game, home, "freeze")
+    check("freeze", "the game goes on after 7 seconds", run.code == 0 and run.said.get("done"), f"exit code {run.code}: {run.text[-300:]}")
+    dumps, reports, logs = run.of(".dmp"), run.of(".json"), run.of(".log")
+    if check("freeze", "one dump, one report and one log are written", len(dumps) == len(reports) == len(logs) == 1, sorted(run.files)):
+        dump, report = dumps[0].read_bytes(), json.loads(reports[0].read_text(encoding="utf-8"))
+        describe("freeze", run, report, "hang")
+        before = len(stand_in.reports)
+        Run(game, home, "send")
+        check("freeze", "it is not sent before the player agrees", len(stand_in.reports) == before, "it was sent by itself")
+        sent = Run(game, home, "approve")
+        arrived = stand_in.reports[before:]
+        if check("freeze", "it is sent once the game asks for it", len(arrived) == 1, f"{len(arrived)} arrived; {sent.text[-300:]}"):
+            compare("freeze", report, arrived[0], dump)
+
+    # Each of these has a counterpart that must write a report. Without it, a game that never notices a freeze would be right.
+    screen = ("--audio-driver", "Dummy")
+    run = Run(game, work / "visible", "freeze", screen)
+    check("minimized", "a freeze in a visible window writes one report", run.said.get("done") and run.said.get("mode") == 0 and len(run.of(".dmp")) == 1, (run.code, run.said.get("mode"), sorted(run.files), run.text[-300:]))
+    run = Run(game, work / "minimized", "minimized", screen)
+    if check("minimized", "the window is minimized all the time", run.said.get("minimized") and run.said.get("still_minimized") and run.said.get("done"), run.text[-300:]):
+        check("minimized", "15 seconds in a minimized window write no report", not run.files, sorted(run.files))
+
+    if debug:
+        game = export(editor, debug, work, "debug", "pause", watch)
+        run = Run(game, work / "no-debugger", "freeze")
+        check("pause", "the debug template notices a freeze", run.said.get("done") and len(run.of(".dmp")) == 1, (run.code, sorted(run.files)))
+        run = Run(game, work / "pause", "pause", ("--headless", "--debug"))
+        if check("pause", "the game stops at a breakpoint and goes on", run.said.get("done") and run.said.get("paused_ms", 0) > 8000, (run.said.get("paused_ms"), run.text[-300:])):
+            check("pause", "9 seconds in the debugger write no report", not run.files, sorted(run.files))
 
 
 def refused(game, work, case, words):
@@ -325,6 +384,7 @@ try:
     refused(game, work, "no", "after a no")
     refused(game, work, "open", "before the player chose")
     window(editor, template, work)
+    freeze(editor, template, debug, work)
     check("all", "the game asked for nothing else", not stand_in.other, stand_in.other)
     have = features(about)
 finally:

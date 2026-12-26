@@ -20,6 +20,7 @@ crash_reporter/spawn_on_crash=false
 crash_reporter/spawn_on_next_launch=false
 crash_reporter/capture_context=true
 crash_reporter/capture_script_errors=true
+crash_reporter/detect_hangs=false
 crash_reporter/include_logs=true
 crash_reporter/retry_count=0
 crash_reporter/timeout_sec=20
