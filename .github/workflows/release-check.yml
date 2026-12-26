@@ -11,6 +11,11 @@ on:
         required: false
         default: ""
         type: string
+      run:
+        description: "Instead of a release: the number of a build run of blazium-games/blazium"
+        required: false
+        default: ""
+        type: string
   pull_request:
     paths: ["release_check/**", "report_format/**", ".github/workflows/release-check.yml"]
   schedule:
@@ -51,7 +56,7 @@ jobs:
       - id: find
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.run && format('Run {0}', inputs.run) || inputs.tag }}
         run: echo "tag=${TAG:-$(gh api repos/blazium-games/blazium/releases/latest --jq .tag_name)}" >> "$GITHUB_OUTPUT"
 
   check:
@@ -60,7 +65,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
+        # A build run has no plain Linux template, so only Windows can be checked early.
+        os: ${{ fromJSON(inputs.run && '["windows-2022"]' || '["ubuntu-24.04", "windows-2022"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -92,18 +98,34 @@ jobs:
               assert socket.gethostbyname(name) == "127.0.0.1", name
           EOF
 
+      - name: Get the build of a run
+        if: inputs.run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.run }}
+        run: |
+          gh run download "$RUN" -R blazium-games/blazium -n windows-editor -D build/editor
+          gh run download "$RUN" -R blazium-games/blazium -n windows-template -D build/template
+
       - name: Crash and compare
         if: steps.before.outputs.cache-hit != 'true'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TAG: ${{ needs.release.outputs.tag }}
+          RUN: ${{ inputs.run }}
         run: |
           mkdir -p results
+          if [ -n "$RUN" ]; then
+            python release_check/check.py --editor build/editor/blazium.windows.editor.x86_64.exe \
+              --template build/template/blazium.windows.template_release.x86_64.exe --results "results/$RUNNER_OS.json"
+            exit
+          fi
           python release_check/check.py --tag "$TAG" --whole --results "results/$RUNNER_OS.json" --android "$RUNNER_TEMP/android"
 
       - name: Every class of the Android template exists
-        if: always() && matrix.os == 'ubuntu-24.04' && steps.before.outputs.cache-hit != 'true'
+        if: always() && !inputs.run && matrix.os == 'ubuntu-24.04' && steps.before.outputs.cache-hit != 'true'
         env:
           TAG: ${{ needs.release.outputs.tag }}
         run: |
