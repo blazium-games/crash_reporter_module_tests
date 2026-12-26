@@ -5,13 +5,19 @@ what the engine wrote with what a stand-in on this computer receives.
     python check.py --tag v0.9.142     one release
     python check.py --editor E --template T --debug-template D    your own build
 
+A release has no macOS editor. Linux exports the games for the Mac, which then runs them:
+    python check.py --mac-games FOLDER     on Linux; with --editor, --template is a macos.zip
+    python3 check.py --prepared FOLDER     on the Mac
+
 Nothing goes to Blazium Games: the game stops when its address is not the stand-in."""
 
 import argparse
 import json
 import os
 import pathlib
+import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -23,7 +29,9 @@ from stand_in import StandIn
 
 HERE = pathlib.Path(__file__).resolve().parent
 WINDOWS = sys.platform == "win32"
-SYSTEM = "Windows" if WINDOWS else "Linux"
+MAC = sys.platform == "darwin"
+SYSTEM = "Windows" if WINDOWS else "macOS" if MAC else "Linux"
+ARCH = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
 APP, BUILD = "00000000-0000-4000-8000-000000000566", "release-check"
 LINE = "Player wrote to"
 SECRETS = ("someone@example.com", "abcdefgh12345678")
@@ -53,7 +61,8 @@ def fetch(args, work):
     with release_files.open_zip(release_files.asset(info, "_windows.64bit.zip" if WINDOWS else "_linux.x86_64.zip"), work, args.whole) as z:
         editor = z.extract(max(z.infolist(), key=lambda f: f.file_size), work)
     with release_files.open_zip(release_files.asset(info, "_export_templates.tpz"), work, args.whole) as z:
-        wanted = "windows_{}_x86_64.exe" if WINDOWS else "linux_{}.x86_64"
+        # One file holds both templates for macOS, each for both processors.
+        wanted = "macos.zip" if args.mac_games else "windows_{}_x86_64.exe" if WINDOWS else "linux_{}.x86_64"
         template, debug = (z.extract(next(f for f in z.infolist() if f.filename.split("/")[-1] == wanted.format(kind)), work) for kind in ("release", "debug"))
         if args.android:
             z.extract(next(f for f in z.infolist() if f.filename.split("/")[-1] == "android_release.apk"), args.android)
@@ -64,12 +73,22 @@ def fetch(args, work):
     return info["tag_name"], editor, template, debug
 
 
+MAC_OPTIONS = """export/distribution_type=0
+application/bundle_identifier="app.blazium.releasecheck"
+codesign/codesign=1
+notarization/notarization=0
+"""
+
+
 def export(editor, template, work, kind, folder="", settings=()):
     folder = folder or kind
     game = work / folder / "game"
     shutil.copytree(HERE / "game", game)
     preset = (game / "export_presets.cfg.in").read_text()
-    preset = preset.replace("@PLATFORM@", "Windows Desktop" if WINDOWS else "Linux").replace("@TEMPLATE@", pathlib.Path(template).resolve().as_posix())
+    preset = preset.replace("@PLATFORM@", "macOS" if args.mac_games else "Windows Desktop" if WINDOWS else "Linux").replace("@TEMPLATE@", pathlib.Path(template).resolve().as_posix())
+    if args.mac_games:
+        # The signature without a certificate is enough for a Mac that did not download the game with a browser.
+        preset = preset.replace('architecture="x86_64"', 'architecture="universal"') + MAC_OPTIONS
     (game / "export_presets.cfg").write_text(preset)
     project = (game / "project.godot").read_text()
     for old, new in settings:
@@ -77,7 +96,7 @@ def export(editor, template, work, kind, folder="", settings=()):
             raise SystemExit(f"{old} is not in project.godot")
         project = project.replace(old, new)
     (game / "project.godot").write_text(project)
-    out = work / folder / "out" / ("check.exe" if WINDOWS else "check.x86_64")
+    out = work / folder / "out" / ("check.zip" if args.mac_games else "check.exe" if WINDOWS else "check.x86_64")
     out.parent.mkdir()
     # The editor keeps its own settings and its own crash reports in the work folder.
     done = subprocess.run([editor, "--headless", "--path", str(game), "--export-" + kind, "check", str(out)],
@@ -88,11 +107,23 @@ def export(editor, template, work, kind, folder="", settings=()):
     return out
 
 
+def unpack(kind):
+    """The program inside a game that Linux exported for this Mac."""
+    folder = work / kind
+    subprocess.run(["ditto", "-x", "-k", str(pathlib.Path(args.prepared) / f"{kind}.zip"), str(folder)], check=True)
+    programs = [p for p in folder.glob("*.app/Contents/MacOS/*") if p.is_file()]
+    if len(programs) != 1:
+        raise SystemExit(f"{kind}: {len(programs)} programs in the app")
+    return programs[0]
+
+
 def environment(home):
     """Every run has its own data folder, and no setting of this computer."""
     home.mkdir(parents=True, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLAZIUM_")}
     env.update(APPDATA=str(home), LOCALAPPDATA=str(home), XDG_DATA_HOME=str(home), XDG_CONFIG_HOME=str(home), XDG_CACHE_HOME=str(home))
+    if MAC:
+        env["HOME"] = str(home)
     env["BLAZIUM_CRASH_REPORTER_ENABLED" if "editor" in home.name else "BLAZIUM_CHECK"] = "0"
     return env
 
@@ -167,6 +198,8 @@ def crash(game, work, case):
     run = Run(game, home, case)
     if not check(case, "the crash ends the game", run.code not in (0, None), f"exit code {run.code}: {run.text[-300:]}"):
         return
+    if MAC:
+        check(case, "it ends with a signal, so that macOS sees a crash", run.code < 0, f"exit code {run.code}")
     dumps, reports, logs = run.of(".dmp"), run.of(".json"), run.of(".log")
     if not check(case, "one dump, one report and one log are written", len(dumps) == len(reports) == len(logs) == 1, sorted(run.files)):
         return
@@ -190,7 +223,7 @@ def describe(case, run, report, kind):
     seen.setdefault("report", {}).update({k: True for k in report if report[k] not in ("", None)})
     seen.setdefault("context", {}).update({k: True for k in context})
     check(case, "the report says what it is", details.get("kind") == kind, details.get("kind"))
-    want = {"app_id": APP, "build_id": BUILD, "app_version": "1.2.3", "app_name": "Blazium release check", "arch": "x86_64", "os": SYSTEM}
+    want = {"app_id": APP, "build_id": BUILD, "app_version": "1.2.3", "app_name": "Blazium release check", "arch": ARCH, "os": SYSTEM}
     check(case, "game, version, build and system are right", all(report.get(k) == v for k, v in want.items()), {k: report.get(k) for k in want})
     if kind == "crash":
         check(case, "it names the engine and its commit", report.get("engine_version") and report.get("engine_hash") == run.said.get("hash"), (report.get("engine_version"), report.get("engine_hash"), run.said.get("hash")))
@@ -226,12 +259,22 @@ def refused(game, work, case, words):
     check(case, f"nothing is sent {words}", len(stand_in.reports) == before and not after.files, sorted(after.files))
 
 
-def window(editor, template, work):
+def mac_only(game, work):
+    # A program that the game starts sends its crash to the game first.
+    run = Run(game, work / "child", "child")
+    check("child", "the game goes on when a program that it started crashes", run.said.get("lives") and run.code == 0, f"exit code {run.code}: {run.text[-300:]}")
+    check("child", "that crash is not reported as one of the game", not run.of(".dmp"), sorted(run.files))
+    run = Run(game, work / "abort", "abort")
+    check("abort", "a signal from outside ends the game", run.code == -signal.SIGABRT, f"exit code {run.code}")
+    check("abort", "it gives one report", len(run.of(".dmp")) == len(run.of(".json")) == 1, sorted(run.files))
+
+
+WINDOW = [(f"crash_reporter/{key}={old}", f"crash_reporter/{key}={new}") for key, old, new in (
+    ("upload_mode", "1", "2"), ("spawn_on_crash", "false", "true"), ("spawn_on_next_launch", "false", "true"))]
+
+
+def window(game, work):
     """The crash window opens once for a crash, and not again at the next starts."""
-    folder = "crash_reporter/"
-    game = export(editor, template, work, "release", "window", [
-        (folder + "upload_mode=1", folder + "upload_mode=2"), (folder + "spawn_on_crash=false", folder + "spawn_on_crash=true"),
-        (folder + "spawn_on_next_launch=false", folder + "spawn_on_next_launch=true")])
     opened = put_window(game.parent)
     home = work / "window-home"
     before = len(stand_in.reports)
@@ -302,29 +345,51 @@ parser.add_argument("--template")
 parser.add_argument("--debug-template")
 parser.add_argument("--work", help="an empty folder; the default is a temporary one")
 parser.add_argument("--android", help="also put the Android template of the release into this folder")
+parser.add_argument("--mac-games", help="only export the games for macOS into this folder")
+parser.add_argument("--prepared", help="on a Mac: the folder that --mac-games filled")
 parser.add_argument("--results", help="write the results to this file")
 args = parser.parse_args()
+if bool(args.prepared) != MAC or (args.mac_games and SYSTEM != "Linux"):
+    raise SystemExit("A Mac needs --prepared, with the folder that --mac-games filled on Linux.")
 seen = {}
 work = pathlib.Path(args.work or tempfile.mkdtemp(prefix="release-check-")).resolve()
 work.mkdir(parents=True, exist_ok=True)
 name = ""
-name, editor, template, debug = ("own build", args.editor, args.template, args.debug_template) if args.editor else fetch(args, work)
-game = export(editor, template, work, "release")
+if args.prepared:
+    name = (pathlib.Path(args.prepared) / "release.txt").read_text().strip()
+    game, debug_game, window_game = (unpack(kind) for kind in ("release", "debug", "window"))
+else:
+    name, editor, template, debug = ("own build", args.editor, args.template, args.debug_template or (args.mac_games and args.template)) if args.editor else fetch(args, work)
+    game = export(editor, template, work, "release")
+    debug_game = export(editor, debug, work, "debug") if debug else None
+    window_game = export(editor, template, work, "release", "window", WINDOW)
+if args.mac_games:
+    out = pathlib.Path(args.mac_games)
+    out.mkdir(parents=True, exist_ok=True)
+    for kind, path in (("release", game), ("debug", debug_game), ("window", window_game)):
+        shutil.move(path, out / f"{kind}.zip")
+    (out / "release.txt").write_text(name)
+    print(f"The games of {name} for macOS are in {out}")
+    sys.exit()
 stand_in = StandIn()
 try:
     first = Run(game, work / "about", "about")
     about = first.said
     if not about or first.code != 0:
         raise SystemExit(f"The exported game did not run (exit code {first.code}).\n{first.text[-3000:]}")
-    for case in ("main", "worker"):
-        crash(game, work, case)
-    if debug:
-        script(export(editor, debug, work, "debug"), work)
-    refused(game, work, "no", "after a no")
-    refused(game, work, "open", "before the player chose")
-    window(editor, template, work)
+    have = []
+    if check("module", "this engine can save crashes", about.get("module") is not False, "the engine has no crash module"):
+        for case in ("main", "worker"):
+            crash(game, work, case)
+        if debug_game:
+            script(debug_game, work)
+        refused(game, work, "no", "after a no")
+        refused(game, work, "open", "before the player chose")
+        if MAC:
+            mac_only(game, work)
+        window(window_game, work)
+        have = features(about)
     check("all", "the game asked for nothing else", not stand_in.other, stand_in.other)
-    have = features(about)
 finally:
     stand_in.close()
 wrong = [r for r in results if r["result"] == "wrong"]

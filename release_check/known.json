@@ -1,5 +1,6 @@
 [
   {"until": "0.9.142", "system": "Windows", "case": "worker", "why": "The Windows engine writes a report only for a crash on the main thread. Fixed by blazium-games/blazium#997."},
   {"until": "0.9.142", "system": "Windows", "case": "window", "why": "The window opens again at every start, and cannot start the game again. Fixed by blazium-games/blazium#997."},
-  {"until": "0.9.142", "system": "Linux", "case": "window", "why": "The window opens again at every start. Fixed by blazium-games/blazium#997."}
+  {"until": "0.9.142", "system": "Linux", "case": "window", "why": "The window opens again at every start. Fixed by blazium-games/blazium#997."},
+  {"until": "0.9.142", "system": "macOS", "case": "module", "why": "The macOS engine has no crash module yet. Built in blazium-games/games_internal#854."}
 ]

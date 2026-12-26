@@ -24,6 +24,10 @@ crash_reporter/include_logs=true
 crash_reporter/retry_count=0
 crash_reporter/timeout_sec=20
 
+[autoload]
+
+Before="*res://before.gd"
+
 [debug]
 
 file_logging/enable_file_logging=true
