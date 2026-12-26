@@ -19,7 +19,7 @@ import time
 
 import minidump
 import release_files
-from stand_in import StandIn
+from stand_in import StandIn, certificate
 
 HERE = pathlib.Path(__file__).resolve().parent
 WINDOWS = sys.platform == "win32"
@@ -68,6 +68,7 @@ def export(editor, template, work, kind, folder="", settings=()):
     folder = folder or kind
     game = work / folder / "game"
     shutil.copytree(HERE / "game", game)
+    shutil.copy(cert, game)
     preset = (game / "export_presets.cfg.in").read_text()
     preset = preset.replace("@PLATFORM@", "Windows Desktop" if WINDOWS else "Linux").replace("@TEMPLATE@", pathlib.Path(template).resolve().as_posix())
     (game / "export_presets.cfg").write_text(preset)
@@ -309,8 +310,9 @@ work = pathlib.Path(args.work or tempfile.mkdtemp(prefix="release-check-")).reso
 work.mkdir(parents=True, exist_ok=True)
 name = ""
 name, editor, template, debug = ("own build", args.editor, args.template, args.debug_template) if args.editor else fetch(args, work)
+cert, key = certificate(work)
 game = export(editor, template, work, "release")
-stand_in = StandIn()
+stand_in = StandIn(cert, key)
 try:
     first = Run(game, work / "about", "about")
     about = first.said
