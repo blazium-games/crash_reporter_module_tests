@@ -50,6 +50,22 @@ Set `application/crash_reporter/endpoint` and `application/crash_reporter/app_id
 blazium --headless --path . -s run_tests.gd
 ```
 
+## Check a release
+
+`release_check` takes the public files of a Blazium release and lets a small game crash: on the main thread, on a worker thread, with a script error, after a no, and before the player chose. It compares each report with what a stand-in on the same computer receives. Nothing is sent to Blazium Games.
+
+```bash
+python release_check/check.py                  # the newest release
+python release_check/check.py --tag v0.9.142   # one release
+```
+
+It needs Python 3.12 or newer and no other package, on Windows or Linux (64 bit). To check your own build, pass `--editor`, `--template` and `--debug-template`.
+
+The workflow **Crash reports of a release** runs it on Windows and Linux once a day and checks each new release until everything is right. You can also start it by hand with a version.
+
+- `features.json` lists the crash features that no later release may lose. Add new ones after a release has them. Each run prints the full list.
+- `known.json` lists faults of released versions, with the last version that has them. Every later version has to be right.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
