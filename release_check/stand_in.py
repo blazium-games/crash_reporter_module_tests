@@ -65,6 +65,7 @@ class StandIn:
 
             def do_PUT(self):
                 left, parts = int(self.headers.get("Content-Length") or 0), []
+                time.sleep(0.5)
                 while left > 0:
                     time.sleep(0.02)
                     part = self.rfile.read(min(left, 16384))
@@ -87,8 +88,14 @@ class StandIn:
             # On Windows "localhost" is the IPv6 address first.
             address_family, _, _, _, address = socket.getaddrinfo("localhost", PORT, type=socket.SOCK_STREAM)[0]
 
+            def server_bind(self):
+                # Small buffers and packets, or a dump fits into the memory of the network at once.
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                if hasattr(socket, "TCP_MAXSEG"):
+                    self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 536)
+                super().server_bind()
+
         self.server = Server(Server.address, Handler)
-        self.server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
         # The handshake belongs to the thread of the connection, not to the one that accepts.
