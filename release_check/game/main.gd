@@ -5,10 +5,14 @@ extends Node
 #   script        a script error after a yes, then a normal end
 #   no, open      crash after a no, and without an answer
 #   send          a normal start, which sends the waiting crash reports
-#   approve       sends the waiting script error, as a game does after the player agreed
+#   approve       sends the waiting script error or freeze, as a game does after the player agreed
+#   freeze        the main thread stands still for 7 seconds, then the game goes on
+#   minimized     the same, but in a minimized window
+#   pause         stops at a breakpoint until check.py lets it go on
 # It says everything to check.py in lines that start with "CHECK ".
 
 const LOCAL := "https://localhost:8377/"
+const FREEZE_MS := 7000 # A freeze is reported after 5 seconds.
 
 var _job := ""
 
@@ -37,7 +41,7 @@ func _ready() -> void:
 	if _job in ["send", "approve"]:
 		_send()
 		return
-	if _job in ["main", "worker", "script"]:
+	if _job in ["main", "worker", "script", "freeze", "minimized", "pause"]:
 		_choose(true)
 	elif _job == "no":
 		_choose(false)
@@ -55,6 +59,23 @@ func _ready() -> void:
 			_break_script.call_deferred()
 			await get_tree().create_timer(2.0).timeout
 			_say({"done": true})
+		"freeze":
+			_say({"mode": DisplayServer.window_get_mode()})
+			await _freeze()
+		"minimized":
+			DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_MINIMIZED)
+			await get_tree().create_timer(8.0).timeout
+			_say({"minimized": DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED})
+			await _freeze()
+			_say({"still_minimized": DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED})
+		"pause":
+			var before := Time.get_ticks_msec()
+			_say({"pausing": true})
+			breakpoint
+			print() # The debugger leaves its prompt on the line.
+			_say({"paused_ms": Time.get_ticks_msec() - before})
+			await get_tree().create_timer(1.0).timeout
+			_say({"done": true})
 		_:
 			CrashReporter.induce_crash()
 	get_tree().quit()
@@ -62,6 +83,12 @@ func _ready() -> void:
 
 func _choose(yes: bool) -> void:
 	Analytics.set_telemetry_consent({"crashes": yes, "errors": yes, "performance": false, "usage": false})
+
+
+func _freeze() -> void:
+	OS.delay_msec(FREEZE_MS)
+	await get_tree().create_timer(1.0).timeout
+	_say({"done": true})
 
 
 func _break_script() -> void:
