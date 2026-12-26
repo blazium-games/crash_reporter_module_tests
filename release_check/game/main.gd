@@ -4,6 +4,9 @@ extends Node
 #   main, worker  crash on that thread after a yes
 #   script        a script error after a yes, then a normal end
 #   no, open      crash after a no, and without an answer
+#   child         after a yes, starts itself as "fall" and goes on when that crashes (macOS)
+#   fall          crashes without a crash handler of its own
+#   abort         after a yes, gets the abort signal from another program (macOS)
 #   send          a normal start, which sends the waiting crash reports
 #   approve       sends the waiting script error, as a game does after the player agreed
 # It says everything to check.py in lines that start with "CHECK ".
@@ -34,10 +37,13 @@ func _ready() -> void:
 	if _job == "about":
 		get_tree().quit()
 		return
+	if _job == "fall":
+		OS.crash("The program that the game started crashes")
+		return
 	if _job in ["send", "approve"]:
 		_send()
 		return
-	if _job in ["main", "worker", "script"]:
+	if _job in ["main", "worker", "script", "child", "abort"]:
 		_choose(true)
 	elif _job == "no":
 		_choose(false)
@@ -51,6 +57,17 @@ func _ready() -> void:
 			WorkerThreadPool.add_task(CrashReporter.induce_crash)
 			await get_tree().create_timer(20.0).timeout
 			_say({"stop": "the crash on a worker thread did not end the game"})
+		"child":
+			var pid := OS.create_process(OS.get_executable_path(), ["--headless", "--disable-crash-handler", "--", "fall"])
+			for i in 60:
+				await get_tree().create_timer(0.5).timeout
+				if not OS.is_process_running(pid):
+					break
+			await get_tree().create_timer(1.0).timeout
+			_say({"lives": pid > 0 and not OS.is_process_running(pid)})
+		"abort":
+			OS.execute("/bin/kill", ["-ABRT", str(OS.get_process_id())])
+			await get_tree().create_timer(5.0).timeout
 		"script":
 			_break_script.call_deferred()
 			await get_tree().create_timer(2.0).timeout

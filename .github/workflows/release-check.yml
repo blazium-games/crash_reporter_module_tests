@@ -150,3 +150,97 @@ jobs:
           path: results
           if-no-files-found: ignore
           retention-days: 30
+
+  # A release has a macOS template but no macOS editor, so Linux exports the games.
+  mac-games:
+    needs: release
+    if: ${{ !inputs.run }}
+    name: Games for macOS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      needed: ${{ steps.apple.outputs.cache-hit != 'true' || steps.intel.outputs.cache-hit != 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Was this release already right on Apple silicon?
+        id: apple
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: results
+          key: right-macos-15-${{ needs.release.outputs.tag }}-${{ hashFiles('release_check/**', 'report_format/**') }}
+          lookup-only: true
+
+      - name: Was this release already right on Intel?
+        id: intel
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: results
+          key: right-macos-15-intel-${{ needs.release.outputs.tag }}-${{ hashFiles('release_check/**', 'report_format/**') }}
+          lookup-only: true
+
+      - name: Export
+        if: steps.apple.outputs.cache-hit != 'true' || steps.intel.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: python3 release_check/check.py --tag "$TAG" --whole --mac-games games
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.apple.outputs.cache-hit != 'true' || steps.intel.outputs.cache-hit != 'true'
+        with:
+          name: mac-games
+          path: games
+          retention-days: 1
+
+  mac-check:
+    needs: [release, mac-games]
+    if: needs.mac-games.outputs.needed == 'true'
+    name: ${{ needs.release.outputs.tag }} on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel] # Apple silicon and Intel.
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Make the live service unreachable
+        run: |
+          for name in api.blazium.online uploader.blazium.online api.blazium.games blazium.games; do
+            echo "127.0.0.1 $name" | sudo tee -a /etc/hosts > /dev/null
+          done
+          sudo dscacheutil -flushcache
+          python3 -c 'import socket; assert {socket.gethostbyname(n) for n in ("api.blazium.online", "uploader.blazium.online")} == {"127.0.0.1"}'
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mac-games
+          path: games
+
+      - name: Crash and compare
+        run: |
+          mkdir -p results
+          python3 release_check/check.py --prepared games --results "results/$RUNNER_OS-$RUNNER_ARCH.json"
+
+      - name: Remember a release that was right
+        if: success() && github.event_name == 'schedule'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: results
+          key: right-${{ matrix.os }}-${{ needs.release.outputs.tag }}-${{ hashFiles('release_check/**', 'report_format/**') }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results-${{ matrix.os }}
+          path: results
+          if-no-files-found: ignore
+          retention-days: 30

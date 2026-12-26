@@ -54,6 +54,8 @@ blazium --headless --path . -s run_tests.gd
 
 `release_check` takes the public files of a Blazium release and lets a small game crash: on the main thread, on a worker thread, with a script error, after a no, and before the player chose. It also puts a stand-in for the crash window beside the game, and checks that the window opens once for a crash. It compares each report with what a stand-in on the same computer receives. Nothing is sent to Blazium Games.
 
+For macOS there is no editor in a release. A Linux runner exports the games (`--mac-games FOLDER`), and a Mac with Apple silicon and one with Intel run them (`--prepared FOLDER`). There it also checks that the game goes on when a program that it started crashes, and that an abort signal from outside ends the game.
+
 ```bash
 python release_check/check.py                  # the newest release
 python release_check/check.py --tag v0.9.142   # one release
