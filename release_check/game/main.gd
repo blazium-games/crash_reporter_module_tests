@@ -8,6 +8,10 @@ extends Node
 #   approve       sends the waiting script error or freeze, as a game does after the player agreed
 #   freeze        the main thread stands still for 7 seconds, then the game goes on
 #   minimized     the same, but in a minimized window
+#   stay          goes on after a yes until check.py ends it by force
+#   stay_no       the same after a no
+#   look          a normal start, which tells of an earlier run without an end
+#   look_no       the same, but the player says no first
 #   pause         stops at a breakpoint until check.py lets it go on
 # It says everything to check.py in lines that start with "CHECK ".
 
@@ -15,6 +19,7 @@ const LOCAL := "https://localhost:8377/"
 const FREEZE_MS := 7000 # A freeze is reported after 5 seconds.
 
 var _job := ""
+var _addon: Node
 
 
 func _ready() -> void:
@@ -29,6 +34,7 @@ func _ready() -> void:
 		"breakpad": CrashReporter.is_breakpad_enabled(), "http": CrashReporter.is_http_upload_available(),
 		"endpoint": CrashReporter.get_endpoint(), "app_id": CrashReporter.get_app_id(), "build_id": CrashReporter.get_build_id(),
 		"crash_dir": CrashReporter.get_crash_directory(), "arch": Engine.get_architecture_name(), "methods": methods,
+		"exits": ProjectSettings.has_setting("application/crash_reporter/report_unclean_exits"),
 	})
 	# Never go on when a report could leave this computer.
 	if not CrashReporter.get_endpoint().begins_with(LOCAL):
@@ -40,6 +46,14 @@ func _ready() -> void:
 		return
 	if _job in ["send", "approve"]:
 		_send()
+		return
+	_add_addon()
+	if _job in ["stay", "stay_no", "look", "look_no"]:
+		if _job != "look":
+			_choose(_job == "stay")
+		_say({"staying": true})
+		await get_tree().create_timer(60.0 if _job.begins_with("stay") else 9.0).timeout
+		get_tree().quit()
 		return
 	if _job in ["main", "worker", "script", "freeze", "minimized", "pause"]:
 		_choose(true)
@@ -82,7 +96,24 @@ func _ready() -> void:
 
 
 func _choose(yes: bool) -> void:
-	Analytics.set_telemetry_consent({"crashes": yes, "errors": yes, "performance": false, "usage": false})
+	var answer := {"crashes": yes, "errors": yes, "performance": false, "usage": false}
+	Analytics.set_telemetry_consent(answer)
+	if _addon != null:
+		_addon.call("set_consent", answer)
+
+
+# check.py puts the addon of Blazium Games into some copies of this game.
+func _add_addon() -> void:
+	const PATH := "res://addons/blazium_games/blazium_games.gd"
+	if not ResourceLoader.exists(PATH):
+		return
+	_addon = load(PATH).new()
+	_addon.set("game_uid", CrashReporter.get_app_id())
+	_addon.set("analytics_build_id", CrashReporter.get_build_id())
+	_addon.set("auto_refresh_config", false)
+	_addon.set("report_errors", true)
+	add_child(_addon)
+	_say({"addon": _addon.get("_errors") != null})
 
 
 func _freeze() -> void:
