@@ -13,7 +13,22 @@ func _initialize() -> void:
 		return
 	print("CrashReporter present. breakpad=%s dir=%s" % [cr.is_breakpad_enabled(), cr.get_crash_directory()])
 	if cr.is_breakpad_enabled():
+		var consent_setting := "application/crash_reporter/require_user_consent"
+		var require_consent: bool = ProjectSettings.get_setting(consent_setting, true)
+		var gated: bool = cr.has_method("is_crashes_allowed") and not cr.is_crashes_allowed()
+		if gated:
+			if not cr.write_minidump().is_empty():
+				push_error("A dump was written before consent.")
+				failed += 1
+			# Only the isolated, offline fixture explicitly opts into a local dump.
+			if OS.get_environment("BLAZIUM_TEST_LOCAL_DUMP") != "1":
+				print("Local dump test skipped without an explicit opt-in.")
+				quit(failed)
+				return
+			ProjectSettings.set_setting(consent_setting, false)
 		var path: String = cr.write_minidump()
+		if gated:
+			ProjectSettings.set_setting(consent_setting, require_consent)
 		if path.is_empty():
 			push_error("write_minidump() returned empty with Breakpad enabled.")
 			failed += 1
