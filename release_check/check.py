@@ -172,11 +172,19 @@ def shape(example, got, optional, path=""):
 def compare(case, written, got, dump=None):
     """The report that arrived has everything the engine wrote, unchanged."""
     report = got["report"]
+    optional = []
+    if "get_freeze_reports" in about.get("methods", []):
+        # The player said no to usage statistics here. Engines after 0.9.149 then take the session out before they send.
+        context = lambda r: (r.get("metadata") or {}).get("context") or {}
+        check(case, "the session is not sent without a yes to usage statistics", "session_id" not in context(report), context(report).get("session_id"))
+        written = json.loads(json.dumps(written))
+        context(written).pop("session_id", None)
+        optional = ["metadata.context.session_id"]
     different = [k for k, v in written.items() if k != "dump_path" and report.get(k) != v]
     check(case, "the report arrives as the engine wrote it", not different, {k: (written[k], report.get(k)) for k in different})
     kind = "engine_script_error" if case == "script" else "engine_crash"
     example = next(r for r in FORMAT["reports"] if r["id"] == kind)
-    wrong = list(shape(example["body"], report, example["optional"]))
+    wrong = list(shape(example["body"], report, example["optional"] + optional))
     check(case, "it has the shape of the shared example", not wrong, wrong)
     check(case, "it names the game and the build", got["headers"].get("X-App-Id") == APP and got["headers"].get("X-Build-Id") == BUILD, got["headers"])
     check(case, "it holds no folder of this computer", str(pathlib.Path.home().name).lower() not in json.dumps(report).lower().replace("\\\\", "\\") or len(pathlib.Path.home().name) < 4, "the user name is in the report")
@@ -362,7 +370,10 @@ def exits(editor, template, work, addon):
     looks = [line for line in text.splitlines() if line.strip().startswith("_errors.watch_exits = ")]
     if len(address) != 1 or len(looks) != 1:
         raise SystemExit("The addon has changed. This check does not know where it sends to.")
-    text = text.replace(address[0], 'const API := "https://localhost:8377/api/v1"')
+    # Blazium Engine has a class of its own with this name. The addon takes the line out when it is switched on in the editor.
+    if "class_name BlaziumGames\n" not in text:
+        raise SystemExit("The addon has changed. Look at fitted_source in its plugin.gd.")
+    text = text.replace("class_name BlaziumGames\n", "#class_name BlaziumGames\n", 1).replace(address[0], 'const API := "https://localhost:8377/api/v1"')
     # The second round is the counterpart: when both look, two have to arrive.
     for folder, want, folders in (("addon-as-it-is", 1, ["runs"]), ("addon-looks-too", 2, ["runs", "blazium_runs"])):
         main.write_text(text if want == 1 else text.replace(looks[0], "\t_errors.watch_exits = true"), encoding="utf-8")
