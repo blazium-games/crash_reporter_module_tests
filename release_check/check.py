@@ -21,11 +21,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import minidump
 import release_files
-from stand_in import StandIn
+from stand_in import StandIn, certificate
 
 HERE = pathlib.Path(__file__).resolve().parent
 WINDOWS = sys.platform == "win32"
@@ -80,10 +81,13 @@ notarization/notarization=0
 """
 
 
-def export(editor, template, work, kind, folder="", settings=()):
+def export(editor, template, work, kind, folder="", settings=(), addon=None):
     folder = folder or kind
     game = work / folder / "game"
     shutil.copytree(HERE / "game", game)
+    shutil.copy(cert, game)
+    if addon:
+        shutil.copytree(addon, game / "addons" / "blazium_games")
     preset = (game / "export_presets.cfg.in").read_text()
     preset = preset.replace("@PLATFORM@", "macOS" if args.mac_games else "Windows Desktop" if WINDOWS else "Linux").replace("@TEMPLATE@", pathlib.Path(template).resolve().as_posix())
     if args.mac_games:
@@ -131,10 +135,14 @@ def environment(home):
 class Run:
     """One start of the game."""
 
-    def __init__(self, game, home, job):
+    def __init__(self, game, home, job, options=("--headless",)):
+        command = [str(game), *options, "--", job]
         try:
-            done = subprocess.run([str(game), "--headless", "--", job], env=environment(home), capture_output=True, text=True, errors="replace", timeout=120)
-            self.code, self.text = done.returncode, done.stdout + done.stderr
+            if job == "pause":
+                self.code, self.text = paused(command, environment(home))
+            else:
+                done = subprocess.run(command, env=environment(home), capture_output=True, text=True, errors="replace", timeout=120)
+                self.code, self.text = done.returncode, done.stdout + done.stderr
         except subprocess.TimeoutExpired as error:
             self.code, self.text = None, str(error)
         self.said = {}
@@ -150,6 +158,24 @@ class Run:
 
     def of(self, ending):
         return [p for name, p in self.files.items() if name.endswith(ending)]
+
+
+def paused(command, env):
+    """Starts the game with the engine's own debugger, and lets it go on 9 seconds after its breakpoint."""
+    game = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    stop = threading.Timer(120, game.kill)
+    stop.start()
+    try:
+        lines = []
+        for line in game.stdout:
+            lines.append(line)
+            if '"pausing"' in line:
+                time.sleep(9)
+                break
+        rest = game.communicate("continue\n")[0] if game.poll() is None else game.stdout.read()
+        return game.returncode, "".join(lines) + rest
+    finally:
+        stop.cancel()
 
 
 def shape(example, got, optional, path=""):
@@ -177,11 +203,19 @@ def shape(example, got, optional, path=""):
 def compare(case, written, got, dump=None):
     """The report that arrived has everything the engine wrote, unchanged."""
     report = got["report"]
+    optional = []
+    if "get_freeze_reports" in about.get("methods", []):
+        # The player said no to usage statistics here. Engines after 0.9.149 then take the session out before they send.
+        context = lambda r: (r.get("metadata") or {}).get("context") or {}
+        check(case, "the session is not sent without a yes to usage statistics", "session_id" not in context(report), context(report).get("session_id"))
+        written = json.loads(json.dumps(written))
+        context(written).pop("session_id", None)
+        optional = ["metadata.context.session_id"]
     different = [k for k, v in written.items() if k != "dump_path" and report.get(k) != v]
     check(case, "the report arrives as the engine wrote it", not different, {k: (written[k], report.get(k)) for k in different})
     kind = "engine_script_error" if case == "script" else "engine_crash"
     example = next(r for r in FORMAT["reports"] if r["id"] == kind)
-    wrong = list(shape(example["body"], report, example["optional"]))
+    wrong = list(shape(example["body"], report, example["optional"] + optional))
     check(case, "it has the shape of the shared example", not wrong, wrong)
     check(case, "it names the game and the build", got["headers"].get("X-App-Id") == APP and got["headers"].get("X-Build-Id") == BUILD, got["headers"])
     check(case, "it holds no folder of this computer", str(pathlib.Path.home().name).lower() not in json.dumps(report).lower().replace("\\\\", "\\") or len(pathlib.Path.home().name) < 4, "the user name is in the report")
@@ -225,7 +259,7 @@ def describe(case, run, report, kind):
     check(case, "the report says what it is", details.get("kind") == kind, details.get("kind"))
     want = {"app_id": APP, "build_id": BUILD, "app_version": "1.2.3", "app_name": "Blazium release check", "arch": ARCH, "os": SYSTEM}
     check(case, "game, version, build and system are right", all(report.get(k) == v for k, v in want.items()), {k: report.get(k) for k in want})
-    if kind == "crash":
+    if kind != "script_error":
         check(case, "it names the engine and its commit", report.get("engine_version") and report.get("engine_hash") == run.said.get("hash"), (report.get("engine_version"), report.get("engine_hash"), run.said.get("hash")))
     steps = [b.get("message") for b in context.get("breadcrumbs") or []]
     check(case, "it has the scene, the tag and the step of the game", context.get("scene") == "CheckScene" and (context.get("tags") or {}).get("level") == "dock" and "Opened the map" in steps, context)
@@ -248,6 +282,145 @@ def script(game, work):
     arrived = stand_in.reports[before:]
     if check("script", "it is sent once the game asks for it", len(arrived) == 1, sent.text[-300:]):
         compare("script", report, arrived[0])
+
+
+def freeze(editor, template, debug, work):
+    """A game that stands still writes one report. A minimized window and a pause in the debugger write none."""
+    watch = [("crash_reporter/detect_hangs=false", "crash_reporter/detect_hangs=true")]
+    game = export(editor, template, work, "release", "freeze", watch)
+    home = work / "freeze-home"
+    run = Run(game, home, "freeze")
+    check("freeze", "the game goes on after 7 seconds", run.code == 0 and run.said.get("done"), f"exit code {run.code}: {run.text[-300:]}")
+    dumps, reports, logs = run.of(".dmp"), run.of(".json"), run.of(".log")
+    if check("freeze", "one dump, one report and one log are written", len(dumps) == len(reports) == len(logs) == 1, sorted(run.files)):
+        dump, report = dumps[0].read_bytes(), json.loads(reports[0].read_text(encoding="utf-8"))
+        describe("freeze", run, report, "hang")
+        before = len(stand_in.reports)
+        Run(game, home, "send")
+        check("freeze", "it is not sent before the player agrees", len(stand_in.reports) == before, "it was sent by itself")
+        sent = Run(game, home, "approve")
+        arrived = stand_in.reports[before:]
+        if check("freeze", "it is sent once the game asks for it", len(arrived) == 1, f"{len(arrived)} arrived; {sent.text[-300:]}"):
+            compare("freeze", report, arrived[0], dump)
+
+    # Each of these has a counterpart that must write a report. Without it, a game that never notices a freeze would be right.
+    screen = ("--audio-driver", "Dummy")
+    run = Run(game, work / "visible", "freeze", screen)
+    check("minimized", "a freeze in a visible window writes one report", run.said.get("done") and run.said.get("mode") == 0 and len(run.of(".dmp")) == 1, (run.code, run.said.get("mode"), sorted(run.files), run.text[-300:]))
+    run = Run(game, work / "minimized", "minimized", screen)
+    if check("minimized", "the window is minimized all the time", run.said.get("minimized") and run.said.get("still_minimized") and run.said.get("done"), run.text[-300:]):
+        check("minimized", "15 seconds in a minimized window write no report", not run.files, sorted(run.files))
+
+    if debug:
+        game = export(editor, debug, work, "debug", "pause", watch)
+        run = Run(game, work / "no-debugger", "freeze")
+        check("pause", "the debug template notices a freeze", run.said.get("done") and len(run.of(".dmp")) == 1, (run.code, sorted(run.files)))
+        run = Run(game, work / "pause", "pause", ("--headless", "--debug"))
+        if check("pause", "the game stops at a breakpoint and goes on", run.said.get("done") and run.said.get("paused_ms", 0) > 8000, (run.said.get("paused_ms"), run.text[-300:])):
+            check("pause", "9 seconds in the debugger write no report", not run.files, sorted(run.files))
+
+
+def ended(game, home, job, folders):
+    """Starts the game and ends it by force, as the system does when memory runs out."""
+    process = subprocess.Popen([str(game), "--headless", "--", job], env=environment(home), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(60):
+            time.sleep(0.5)
+            if all(left(home, f) for f in folders):
+                break
+        time.sleep(3)
+        return process.poll() is None
+    finally:
+        process.kill()
+        process.wait()
+
+
+def left(home, folder):
+    return [p for p in home.rglob("*.json") if p.parent.name == folder]
+
+
+def older(home, seconds=100):
+    """As if the game had ended earlier. Nobody has to wait for it."""
+    for path in left(home, "runs") + left(home, "blazium_runs"):
+        run = json.loads(path.read_text(encoding="utf-8"))
+        run["seen"] -= seconds
+        path.write_text(json.dumps(run), encoding="utf-8")
+
+
+def told(since):
+    """The runs without an end that arrived. Other script errors do not count here."""
+    return [(e, e["batch"]) for e in stand_in.errors[since:] if any(x.get("type") == "UNCLEAN_EXIT" for x in e["batch"]["errors"])]
+
+
+ENDED = [("crash_reporter/detect_hangs=false", "crash_reporter/detect_hangs=false\ncrash_reporter/report_unclean_exits=true")]
+
+
+def exits(game, work):
+    """A game that was ended by force tells it once at a later start."""
+    case = "ended"
+    home = work / "ended-home"
+    check(case, "the game was still running when it was ended", ended(game, home, "stay", ["runs"]), "it had stopped by itself")
+    files = left(home, "runs")
+    if not check(case, "one small file about the run is left", len(files) == 1, files):
+        return
+    since, reports = len(stand_in.errors), len(stand_in.reports)
+    Run(game, home, "look")
+    check(case, "a start right after it tells nothing yet", not told(since) and left(home, "runs") == files, (told(since), left(home, "runs")))
+    older(home)
+    run = Run(game, home, "look")
+    got = told(since)
+    if check(case, "a later start tells it once", len(got) == 1, (len(got), run.text[-300:])):
+        head, batch = got[0]
+        entry = batch["errors"][0]
+        check(case, "it names the game and the build", head["headers"].get("X-App-Id") == APP and head["headers"].get("X-Build-Id") == BUILD, head["headers"])
+        check(case, "it holds only what the policy names", set(batch) <= {"id", "os", "arch", "build_channel", "engine_version", "debug_build", "origin", "errors"} and
+              set(entry) == {"type", "function", "scene", "count", "first_in_run", "time"} and entry["scene"] == "res://main.tscn", batch)
+    for _ in range(2):
+        Run(game, home, "look")
+    check(case, "the next starts do not tell it again, and leave no file", len(told(since)) == 1 and not left(home, "runs"), (len(told(since)), left(home, "runs")))
+    check(case, "it is no crash report", len(stand_in.reports) == reports, len(stand_in.reports) - reports)
+
+    since = len(stand_in.errors)
+    run = Run(game, work / "ended-crash", "main")
+    older(work / "ended-crash")
+    Run(game, work / "ended-crash", "look")
+    check(case, "a crash is told as a crash only", len(run.of(".dmp")) == 1 and len(stand_in.reports) == reports + 1 and not told(since), (sorted(run.files), len(stand_in.reports) - reports, told(since)))
+
+    ended(game, work / "ended-no", "stay_no", [])
+    check(case, "after a no there is no file", not left(work / "ended-no", "runs"), left(work / "ended-no", "runs"))
+    ended(game, work / "ended-later-no", "stay", ["runs"])
+    older(work / "ended-later-no")
+    Run(game, work / "ended-later-no", "look_no")
+    check(case, "a later no deletes the file and tells nothing", not told(since) and not left(work / "ended-later-no", "runs"), (told(since), left(work / "ended-later-no", "runs")))
+
+
+def with_addon(editor, template, work, addon):
+    """The addon of Blazium Games does not tell the same run a second time."""
+    case = "addon"
+    copy = work / "addon"
+    shutil.copytree(addon, copy)
+    main = copy / "blazium_games.gd"
+    text = main.read_text(encoding="utf-8")
+    address = [line for line in text.splitlines() if line.startswith("const API ")]
+    looks = [line for line in text.splitlines() if line.strip().startswith("_errors.watch_exits = ")]
+    if len(address) != 1 or len(looks) != 1:
+        raise SystemExit("The addon has changed. This check does not know where it sends to.")
+    # Blazium Engine has a class of its own with this name. The addon takes the line out when it is switched on in the editor.
+    if "class_name BlaziumGames\n" not in text:
+        raise SystemExit("The addon has changed. Look at fitted_source in its plugin.gd.")
+    text = text.replace("class_name BlaziumGames\n", "#class_name BlaziumGames\n", 1).replace(address[0], 'const API := "https://localhost:8377/api/v1"')
+    # The second round is the counterpart: when both look, two have to arrive.
+    for folder, want, folders in (("addon-as-it-is", 1, ["runs"]), ("addon-looks-too", 2, ["runs", "blazium_runs"])):
+        main.write_text(text if want == 1 else text.replace(looks[0], "\t_errors.watch_exits = true"), encoding="utf-8")
+        game = export(editor, template, work, "release", folder, ENDED, copy)
+        home = work / (folder + "-home")
+        since = len(stand_in.errors)
+        ended(game, home, "stay", folders)
+        older(home)
+        run = Run(game, home, "look")
+        check(case, "the addon runs in the game", run.said.get("addon"), run.text[-300:])
+        what = "engine and addon together tell it once" if want == 1 else "if the addon looked too, this check would see both"
+        check(case, what, len(told(since)) == want, (len(told(since)), [b for _, b in told(since)], run.text[-300:]))
 
 
 def refused(game, work, case, words):
@@ -343,6 +516,7 @@ parser.add_argument("--whole", action="store_true", help="download whole files a
 parser.add_argument("--editor")
 parser.add_argument("--template")
 parser.add_argument("--debug-template")
+parser.add_argument("--addon", help="the folder addons/blazium_games, to check a game that has it")
 parser.add_argument("--work", help="an empty folder; the default is a temporary one")
 parser.add_argument("--android", help="also put the Android template of the release into this folder")
 parser.add_argument("--mac-games", help="only export the games for macOS into this folder")
@@ -356,22 +530,29 @@ work = pathlib.Path(args.work or tempfile.mkdtemp(prefix="release-check-")).reso
 work.mkdir(parents=True, exist_ok=True)
 name = ""
 if args.prepared:
-    name = (pathlib.Path(args.prepared) / "release.txt").read_text().strip()
-    game, debug_game, window_game = (unpack(kind) for kind in ("release", "debug", "window"))
+    prepared = pathlib.Path(args.prepared)
+    name = (prepared / "release.txt").read_text().strip()
+    cert, key = prepared / "stand_in.crt", prepared / "stand_in.key"
+    game, debug_game, window_game, ended_game = (unpack(kind) for kind in ("release", "debug", "window", "ended"))
 else:
     name, editor, template, debug = ("own build", args.editor, args.template, args.debug_template or (args.mac_games and args.template)) if args.editor else fetch(args, work)
+    cert, key = certificate(work)
     game = export(editor, template, work, "release")
     debug_game = export(editor, debug, work, "debug") if debug else None
     window_game = export(editor, template, work, "release", "window", WINDOW)
+    ended_game = export(editor, template, work, "release", "ended", ENDED)
 if args.mac_games:
     out = pathlib.Path(args.mac_games)
     out.mkdir(parents=True, exist_ok=True)
-    for kind, path in (("release", game), ("debug", debug_game), ("window", window_game)):
+    for kind, path in (("release", game), ("debug", debug_game), ("window", window_game), ("ended", ended_game)):
         shutil.move(path, out / f"{kind}.zip")
+    # The games trust only this certificate. It is new for every run and good for nothing else.
+    shutil.copy(cert, out / "stand_in.crt")
+    shutil.copy(key, out / "stand_in.key")
     (out / "release.txt").write_text(name)
     print(f"The games of {name} for macOS are in {out}")
     sys.exit()
-stand_in = StandIn()
+stand_in = StandIn(cert, key)
 try:
     first = Run(game, work / "about", "about")
     about = first.said
@@ -385,9 +566,17 @@ try:
             script(debug_game, work)
         refused(game, work, "no", "after a no")
         refused(game, work, "open", "before the player chose")
-        if MAC:
-            mac_only(game, work)
         window(window_game, work)
+        if MAC:
+            mac_only(game, work) # The engine does not look for freezes on macOS.
+        else:
+            freeze(editor, template, debug, work)
+        if about.get("exits"):
+            exits(ended_game, work)
+        else:
+            print("This engine does not tell of runs without an end yet.")
+        if about.get("exits") and args.addon:
+            with_addon(editor, template, work, pathlib.Path(args.addon).resolve())
         have = features(about)
     check("all", "the game asked for nothing else", not stand_in.other, stand_in.other)
 finally:

@@ -8,12 +8,21 @@ extends Node
 #   fall          crashes without a crash handler of its own
 #   abort         after a yes, gets the abort signal from another program (macOS)
 #   send          a normal start, which sends the waiting crash reports
-#   approve       sends the waiting script error, as a game does after the player agreed
+#   approve       sends the waiting script error or freeze, as a game does after the player agreed
+#   freeze        the main thread stands still for 7 seconds, then the game goes on
+#   minimized     the same, but in a minimized window
+#   stay          goes on after a yes until check.py ends it by force
+#   stay_no       the same after a no
+#   look          a normal start, which tells of an earlier run without an end
+#   look_no       the same, but the player says no first
+#   pause         stops at a breakpoint until check.py lets it go on
 # It says everything to check.py in lines that start with "CHECK ".
 
-const LOCAL := "http://127.0.0.1:8377/"
+const LOCAL := "https://localhost:8377/"
+const FREEZE_MS := 7000 # A freeze is reported after 5 seconds.
 
 var _job := ""
+var _addon: Node
 
 
 func _ready() -> void:
@@ -28,6 +37,7 @@ func _ready() -> void:
 		"breakpad": CrashReporter.is_breakpad_enabled(), "http": CrashReporter.is_http_upload_available(),
 		"endpoint": CrashReporter.get_endpoint(), "app_id": CrashReporter.get_app_id(), "build_id": CrashReporter.get_build_id(),
 		"crash_dir": CrashReporter.get_crash_directory(), "arch": Engine.get_architecture_name(), "methods": methods,
+		"exits": ProjectSettings.has_setting("application/crash_reporter/report_unclean_exits"),
 	})
 	# Never go on when a report could leave this computer.
 	if not CrashReporter.get_endpoint().begins_with(LOCAL):
@@ -43,7 +53,15 @@ func _ready() -> void:
 	if _job in ["send", "approve"]:
 		_send()
 		return
-	if _job in ["main", "worker", "script", "child", "abort"]:
+	_add_addon()
+	if _job in ["stay", "stay_no", "look", "look_no"]:
+		if _job != "look":
+			_choose(_job == "stay")
+		_say({"staying": true})
+		await get_tree().create_timer(60.0 if _job.begins_with("stay") else 9.0).timeout
+		get_tree().quit()
+		return
+	if _job in ["main", "worker", "script", "freeze", "minimized", "pause", "child", "abort"]:
 		_choose(true)
 	elif _job == "no":
 		_choose(false)
@@ -72,13 +90,53 @@ func _ready() -> void:
 			_break_script.call_deferred()
 			await get_tree().create_timer(2.0).timeout
 			_say({"done": true})
+		"freeze":
+			_say({"mode": DisplayServer.window_get_mode()})
+			await _freeze()
+		"minimized":
+			DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_MINIMIZED)
+			await get_tree().create_timer(8.0).timeout
+			_say({"minimized": DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED})
+			await _freeze()
+			_say({"still_minimized": DisplayServer.window_get_mode() == DisplayServer.WINDOW_MODE_MINIMIZED})
+		"pause":
+			var before := Time.get_ticks_msec()
+			_say({"pausing": true})
+			breakpoint
+			print() # The debugger leaves its prompt on the line.
+			_say({"paused_ms": Time.get_ticks_msec() - before})
+			await get_tree().create_timer(1.0).timeout
+			_say({"done": true})
 		_:
 			CrashReporter.induce_crash()
 	get_tree().quit()
 
 
 func _choose(yes: bool) -> void:
-	Analytics.set_telemetry_consent({"crashes": yes, "errors": yes, "performance": false, "usage": false})
+	var answer := {"crashes": yes, "errors": yes, "performance": false, "usage": false}
+	Analytics.set_telemetry_consent(answer)
+	if _addon != null:
+		_addon.call("set_consent", answer)
+
+
+# check.py puts the addon of Blazium Games into some copies of this game.
+func _add_addon() -> void:
+	const PATH := "res://addons/blazium_games/blazium_games.gd"
+	if not ResourceLoader.exists(PATH):
+		return
+	_addon = load(PATH).new()
+	_addon.set("game_uid", CrashReporter.get_app_id())
+	_addon.set("analytics_build_id", CrashReporter.get_build_id())
+	_addon.set("auto_refresh_config", false)
+	_addon.set("report_errors", true)
+	add_child(_addon)
+	_say({"addon": _addon.get("_errors") != null})
+
+
+func _freeze() -> void:
+	OS.delay_msec(FREEZE_MS)
+	await get_tree().create_timer(1.0).timeout
+	_say({"done": true})
 
 
 func _break_script() -> void:
