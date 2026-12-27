@@ -36,7 +36,7 @@ def certificate(folder):
 
 class StandIn:
     def __init__(self, cert, key):
-        self.reports, self.files, self.other = [], {}, []
+        self.reports, self.files, self.other, self.errors = [], {}, [], []
         stand_in = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -53,6 +53,9 @@ class StandIn:
 
             def do_POST(self):
                 body = self._body()
+                if self.path == "/api/v1/public/errors":
+                    stand_in.errors.append({"headers": dict(self.headers), "batch": json.loads(body)})
+                    return self._answer(202, {"ok": True, "accepted": 1})
                 if self.path != "/api/v1/public/crashes":
                     stand_in.other.append("POST " + self.path)
                     return self._answer(404, {"error": {"code": 4040}})

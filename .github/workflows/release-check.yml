@@ -117,6 +117,16 @@ jobs:
           DISPLAY=:99 openbox > /dev/null 2>&1 &
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
 
+      - name: Get the addon of Blazium Games
+        if: steps.before.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(gh api repos/blazium-games/games_plugin/releases/latest --jq .tag_name)
+          git clone -q --depth 1 --branch "$version" https://github.com/blazium-games/games_plugin.git addon
+          echo "Addon $version"
+
       - name: Crash and compare
         if: steps.before.outputs.cache-hit != 'true'
         shell: bash
@@ -128,10 +138,10 @@ jobs:
           mkdir -p results
           if [ -n "$RUN" ]; then
             python release_check/check.py --editor build/editor/blazium.windows.editor.x86_64.exe \
-              --template build/template/blazium.windows.template_release.x86_64.exe --results "results/$RUNNER_OS.json"
+              --template build/template/blazium.windows.template_release.x86_64.exe --results "results/$RUNNER_OS.json" --addon addon/addons/blazium_games
             exit
           fi
-          python release_check/check.py --tag "$TAG" --whole --results "results/$RUNNER_OS.json" --android "$RUNNER_TEMP/android"
+          python release_check/check.py --tag "$TAG" --whole --results "results/$RUNNER_OS.json" --android "$RUNNER_TEMP/android" --addon addon/addons/blazium_games
 
       - name: Every class of the Android template exists
         if: always() && !inputs.run && matrix.os == 'ubuntu-24.04' && steps.before.outputs.cache-hit != 'true'
