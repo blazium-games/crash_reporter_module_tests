@@ -13,12 +13,14 @@ def read(data):
     for i in range(count):
         kind, size, at = struct.unpack_from("<III", data, table + 12 * i)
         if size:
-            streams.setdefault(kind, at)
+            streams.setdefault(kind, (at, size))
     out = {"threads": [], "crashed": None, "code": None}
     if THREADS in streams:
-        at = streams[THREADS]
-        out["threads"] = [struct.unpack_from("<I", data, at + 4 + 48 * i)[0] for i in range(struct.unpack_from("<I", data, at)[0])]
+        at, size = streams[THREADS]
+        count = struct.unpack_from("<I", data, at)[0]
+        first = at + size - 48 * count # On macOS four empty bytes stand before the first thread.
+        out["threads"] = [struct.unpack_from("<I", data, first + 48 * i)[0] for i in range(count)]
     if EXCEPTION in streams:
-        at = streams[EXCEPTION]
+        at = streams[EXCEPTION][0]
         out["crashed"], out["code"] = struct.unpack_from("<I", data, at)[0], struct.unpack_from("<I", data, at + 8)[0]
     return out
