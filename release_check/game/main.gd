@@ -58,7 +58,8 @@ func _ready() -> void:
 		if _job != "look":
 			_choose(_job == "stay")
 		_say({"staying": true})
-		await get_tree().create_timer(60.0 if _job.begins_with("stay") else 9.0).timeout
+		# The engine looks twice, 30 seconds apart, before it says that a run ended.
+		await get_tree().create_timer(60.0 if _job.begins_with("stay") else 45.0).timeout
 		get_tree().quit()
 		return
 	if _job in ["main", "worker", "script", "freeze", "minimized", "pause", "child", "abort"]:
